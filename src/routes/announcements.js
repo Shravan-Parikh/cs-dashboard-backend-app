@@ -6,6 +6,9 @@ import {
   fetchSlice,
   dateWindows,
   pool,
+  fetchPage,
+  isBseBlocked,
+  BseBlockedError,
 } from '../bseClient.js';
 import { nameLookup, companiesForIndex } from '../companies.js';
 import { bucketCatalogue, resolveBuckets, bucketFor } from '../csRelevance.js';
@@ -25,6 +28,10 @@ const clamp = (v, lo, hi, dflt) => {
  * UTC would report "yesterday" for anything before 05:30 and the reported range
  * would disagree with the range actually sent to BSE (which uses local dates).
  */
+/** 503 with a stable code so the UI can say what's wrong instead of "retry". */
+const blocked = (res) =>
+  res.status(503).json({ error: new BseBlockedError().message, code: 'BSE_BLOCKED' });
+
 const iso = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
@@ -117,6 +124,14 @@ router.get('/announcements/latest', async (req, res) => {
     for (const f of b.filters) {
       for (const w of windows) jobs.push({ bucket: b, filter: f, window: w });
     }
+  }
+
+  // One cheap probe first: if BSE is blocking us, 35 parallel slices would all
+  // fail anyway and the user would be told to "refresh to retry".
+  try {
+    await fetchPage({ from: to, to, category: 'Result', subcategory: 'Financial Results', attempts: 1 });
+  } catch (e) {
+    if (isBseBlocked(e)) return blocked(res);
   }
 
   const started = Date.now();
@@ -227,6 +242,7 @@ router.get('/company/:scrip', async (req, res) => {
   try {
     raw = await fetchAnnouncements({ from, to, scripCode: scrip, category: '-1', maxPages: 40 });
   } catch (e) {
+    if (isBseBlocked(e)) return blocked(res);
     return res.status(502).json({ error: `BSE request failed: ${e.message}` });
   }
 
@@ -295,6 +311,7 @@ router.post('/announcements', async (req, res) => {
   try {
     ({ announcements: fetched, failed } = await fetchForScrips(scrips, { from, to, category }));
   } catch (e) {
+    if (isBseBlocked(e)) return blocked(res);
     return res.status(502).json({ error: `BSE request failed: ${e.message}` });
   }
   const failedSet = new Set(failed);

@@ -177,6 +177,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const PAGE_SIZE = 50;
 
 /**
+ * BSE fronts its API with Akamai Bot Manager. Since late Nov 2026 every request
+ * that hasn't passed the browser-side sensor check gets a 403 "Access Denied"
+ * page — from Cloud Run and from a laptop alike. That is not transient, so it
+ * must not be retried or reported as "refresh to retry".
+ */
+export const BSE_BLOCKED_MESSAGE =
+  'BSE is currently blocking automated access to its announcements API, so live BSE filings are unavailable. Compliance, tasks, meetings, Know the Law and PIT case law are unaffected.';
+
+export class BseBlockedError extends Error {
+  constructor() {
+    super(BSE_BLOCKED_MESSAGE);
+    this.code = 'BSE_BLOCKED';
+  }
+}
+
+export const isBseBlocked = (e) => e?.code === 'BSE_BLOCKED';
+
+/**
  * Run async thunks with a bounded concurrency. A thunk that throws resolves to
  * `null` so one bad page never sinks a whole feed.
  */
@@ -232,12 +250,16 @@ export async function fetchPage({
     if (attempt > 0) await sleep(300 * attempt);
     try {
       const res = await bseGet(`${ANN_URL}?${params}`);
+      if (res.status === 403 && /Access Denied/i.test(res.body.toString('utf8'))) {
+        throw new BseBlockedError(); // permanent until BSE lifts it — don't retry
+      }
       if (!res.ok) throw new Error(`BSE ${res.status} for scrip ${scripCode || 'market'}`);
       const payload = decode(res.body.toString('utf8'));
       const rows = (payload.Table || []).map(parseRow);
       const total = Number(payload.Table1?.[0]?.ROWCNT ?? rows.length) || 0;
       return { rows, total };
     } catch (e) {
+      if (isBseBlocked(e)) throw e;
       lastErr = e;
     }
   }
@@ -333,7 +355,8 @@ export async function fetchForScrips(scrips, { from, to, category = '-1', onProg
         const anns = await fetchAnnouncements({ from, to, scripCode: codes[i], category });
         out.push(...anns);
         ok = true;
-      } catch {
+      } catch (e) {
+        if (isBseBlocked(e)) throw e;
         if (attempt === 0) await sleep(400); // brief backoff before one retry
       }
     }
