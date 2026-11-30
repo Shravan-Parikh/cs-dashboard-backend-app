@@ -63,6 +63,16 @@ service cloud.firestore {
       allow read, write: if isOwner(uid);
     }
 
+    // Daily snapshots of BSE's RSS feed (public filings, shared by all users).
+    // BSE's feed only covers today, so whichever signed-in user's request lands
+    // first saves the day. Doc id must be a date; payload limited to the rows.
+    match /cs_bse_feed/{day} {
+      allow read: if signedIn();
+      allow write: if signedIn()
+        && day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly(['day', 'rows', 'count', 'updatedAt']);
+    }
+
     // Usage log. Users may only append events stamped with their own uid, and
     // may never read, edit or delete them. Admins read for pilot feedback.
     match /cs_activity/{eventId} {

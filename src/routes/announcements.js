@@ -12,6 +12,7 @@ import {
 } from '../bseClient.js';
 import { nameLookup, companiesForIndex } from '../companies.js';
 import { bucketCatalogue, resolveBuckets, bucketFor } from '../csRelevance.js';
+import { csFilings, allFilings } from '../bseRss.js';
 
 const router = Router();
 
@@ -28,6 +29,19 @@ const clamp = (v, lo, hi, dflt) => {
  * UTC would report "yesterday" for anything before 05:30 and the reported range
  * would disagree with the range actually sent to BSE (which uses local dates).
  */
+/** Days from a YYYY-MM-DD date to today, inclusive — how far back the RSS fallback must reach. */
+const daysSince = (isoDate) => {
+  const d = new Date(String(isoDate).slice(0, 10) + 'T00:00:00');
+  const n = Math.round((Date.now() - d.getTime()) / 86400000) + 1;
+  return Math.max(1, Math.min(90, Number.isFinite(n) ? n : 1));
+};
+
+/** Shown with every RSS-backed response so the UI can be honest about coverage. */
+const rssNote = (coverage) =>
+  'BSE is blocking its announcements API, so filings now come from BSE’s official RSS feed. ' +
+  'The feed only covers today, so earlier days appear once they have been captured' +
+  (coverage?.missing?.length ? ` (${coverage.missing.length} day(s) in this window not captured yet).` : '.');
+
 /** 503 with a stable code so the UI can say what's wrong instead of "retry". */
 const blocked = (res) =>
   res.status(503).json({ error: new BseBlockedError().message, code: 'BSE_BLOCKED' });
@@ -131,7 +145,7 @@ router.get('/announcements/latest', async (req, res) => {
   try {
     await fetchPage({ from: to, to, category: 'Result', subcategory: 'Financial Results', attempts: 1 });
   } catch (e) {
-    if (isBseBlocked(e)) return blocked(res);
+    if (isBseBlocked(e)) return latestFromRss(req, res, { days, limit, buckets, keyword, index, scrips });
   }
 
   const started = Date.now();
@@ -222,6 +236,66 @@ router.get('/announcements/latest', async (req, res) => {
 });
 
 /**
+ * The latest feed, served from BSE's RSS while the API is blocked. Same
+ * response shape as the API path, plus `meta.source` and a coverage note.
+ */
+async function latestFromRss(req, res, { days, limit, buckets, keyword, index, scrips }) {
+  const started = Date.now();
+  let data;
+  try {
+    // Scoped to named companies (dashboard, "My companies"): include filings the
+    // headline rules couldn't bucket. Many BSE headlines are just "Disclosure
+    // attached." — fine to drop from a market-wide CS feed, not from your own
+    // client's filings.
+    data = scrips.size > 0
+      ? await allFilings({ days, idToken: req.idToken })
+      : await csFilings({ days, idToken: req.idToken });
+  } catch (e) {
+    return res.status(503).json({ error: `BSE's RSS feed is unavailable too: ${e.message}`, code: 'BSE_FEED_DOWN' });
+  }
+  const wanted = new Set(buckets.map((b) => b.id));
+  const names = nameLookup();
+  let rows = data.rows
+    .map((r) => (r.bucket ? r : { ...r, bucket: 'other', bucketLabel: 'Other filing', reference: '' }))
+    .filter((r) => wanted.has(r.bucket) || (scrips.size > 0 && r.bucket === 'other'))
+    .map((r) => {
+      const nm = names.get(r.scrip_code) || {};
+      return { ...r, symbol: nm.symbol || '', company: r.company || nm.company || r.scrip_code, inUniverse: names.has(r.scrip_code) };
+    });
+
+  const perBucket = {};
+  for (const b of buckets) perBucket[b.id] = 0;
+  rows.forEach((r) => (perBucket[r.bucket] = (perBucket[r.bucket] || 0) + 1));
+
+  if (scrips.size > 0) rows = rows.filter((r) => scrips.has(r.scrip_code));
+  else if (index && index !== 'All') {
+    const allowed = new Set(companiesForIndex(index).map((c) => c.scrip_code));
+    rows = rows.filter((r) => allowed.has(r.scrip_code));
+  }
+  if (keyword) rows = rows.filter((r) => `${r.headline} ${r.company}`.toLowerCase().includes(keyword));
+
+  rows.sort((a, b) => (b.news_dt || '').localeCompare(a.news_dt || ''));
+  const total = rows.length;
+  const from = new Date();
+  from.setDate(from.getDate() - (days - 1));
+
+  res.json({
+    rows: rows.slice(0, limit),
+    meta: {
+      from: iso(from), to: iso(new Date()), days, windows: 1, slices: 1, failedSlices: 0,
+      buckets: buckets.map((b) => b.id), perBucket, total, returned: Math.min(total, limit),
+      truncated: false,
+      scoped: scrips.size > 0 ? 'scrips' : index !== 'All' ? 'index' : 'market',
+      fetchedAt: data.coverage.fetchedAt,
+      elapsedMs: Date.now() - started,
+      source: 'rss',
+      coverage: data.coverage,
+      notice: rssNote(data.coverage),
+    },
+  });
+}
+
+/**
  * GET /api/company/:scrip?months=12
  *
  * Full filing timeline for one company. Single-scrip queries have no date-span
@@ -239,11 +313,18 @@ router.get('/company/:scrip', async (req, res) => {
   from.setMonth(from.getMonth() - months);
 
   let raw;
+  let rssMeta = null;
   try {
     raw = await fetchAnnouncements({ from, to, scripCode: scrip, category: '-1', maxPages: 40 });
   } catch (e) {
-    if (isBseBlocked(e)) return blocked(res);
-    return res.status(502).json({ error: `BSE request failed: ${e.message}` });
+    if (!isBseBlocked(e)) return res.status(502).json({ error: `BSE request failed: ${e.message}` });
+    try {
+      const data = await allFilings({ days: Math.min(90, months * 31), idToken: req.idToken });
+      raw = data.rows.filter((r) => r.scrip_code === scrip);
+      rssMeta = { source: 'rss', coverage: data.coverage, notice: rssNote(data.coverage) };
+    } catch (e2) {
+      return blocked(res);
+    }
   }
 
   const names = nameLookup();
@@ -276,6 +357,7 @@ router.get('/company/:scrip', async (req, res) => {
       csRelevant: rows.filter((r) => r.bucket).length,
       byCategory,
       byBucket,
+      ...(rssMeta || {}),
     },
   });
 });
@@ -308,11 +390,23 @@ router.post('/announcements', async (req, res) => {
   const names = nameLookup();
 
   let fetched, failed;
+  let rssMeta = null;
   try {
     ({ announcements: fetched, failed } = await fetchForScrips(scrips, { from, to, category }));
   } catch (e) {
-    if (isBseBlocked(e)) return blocked(res);
-    return res.status(502).json({ error: `BSE request failed: ${e.message}` });
+    if (!isBseBlocked(e)) return res.status(502).json({ error: `BSE request failed: ${e.message}` });
+    try {
+      const data = await allFilings({ days: daysSince(from), idToken: req.idToken });
+      const want = new Set(scrips);
+      fetched = data.rows.filter((r) => {
+        const day = (r.news_dt || '').slice(0, 10);
+        return want.has(r.scrip_code) && day >= from && day <= to;
+      });
+      failed = [];
+      rssMeta = { source: 'rss', coverage: data.coverage, notice: rssNote(data.coverage) };
+    } catch {
+      return blocked(res);
+    }
   }
   const failedSet = new Set(failed);
 
@@ -361,6 +455,7 @@ router.post('/announcements', async (req, res) => {
       failed: failed.length,
       failedScrips: failed,
       resolved,
+      ...(rssMeta || {}),
     },
   });
 });
