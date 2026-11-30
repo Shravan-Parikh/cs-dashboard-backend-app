@@ -100,3 +100,42 @@ capped at **one day**, and market-wide with a named category at **~30 days**.
 The cap is volume-independent, so ranges are chunked at 25 days. Some BSE
 responses carry malformed HTTP headers that Node's `fetch` rejects outright;
 `bseGet()` falls back to `node:https` with `insecureHTTPParser` for those.
+
+## Where filings come from (BSE block, Nov 2026)
+
+Since late November 2026 `api.bseindia.com` sits behind Akamai Bot Manager and
+returns `403 Access Denied` to every server-side client — from Cloud Run and
+from a laptop alike, with or without a bseindia.com cookie warm-up. So every
+filings route (company timeline, Latest Filings, Announcements search) tries
+sources in this order:
+
+1. **BSE API** (`src/bseClient.js`) — still tried first, so nothing needs to
+   change if BSE lifts the block. A 403 is remembered for 10 minutes so each
+   request doesn't pay for a failed probe.
+2. **NSE corporate announcements** (`src/nseClient.js`) —
+   `https://www.nseindia.in/api/corporate-announcements?index=equities&symbol=…&from_date=DD-MM-YYYY&to_date=DD-MM-YYYY`.
+   Full history in one request per company (HUL: 99 filings / 12 months), and
+   market-wide without `symbol` (~15k filings per month in one response).
+   No cookie warm-up is needed (`www.nseindia.com/api/*` now 301s to
+   `www.nseindia.in`, and both home pages 403 a script anyway). Verified from a
+   Google Cloud IP as well as locally. Requests are serialised ≥400 ms apart and
+   cached (past days 6 h, today 3 min). Responses carry `meta.source: 'nse'`.
+   PDFs come from `nsearchives.nseindia.in`, which the `/api/pdf` proxy allows.
+3. **BSE RSS feed** (`src/bseRss.js`) — today only, plus daily Firestore
+   snapshots. Used if NSE is down, and for companies **listed only on BSE**,
+   which NSE doesn't carry.
+
+BSE scrip code ↔ NSE symbol comes from `src/data/bse_nse_map.json` (≈2,500
+dual-listed scrips, joined on ISIN from BSE's bhavcopy and NSE's
+`EQUITY_L.csv`). Regenerate it occasionally for new listings:
+
+    node scripts/build-nse-map.js
+
+NSE has its own category names; `nseClient.js` maps them onto the CS buckets
+(results are filed under "Outcome of Board Meeting", so that one is classified
+from the text).
+
+Fragile bits: NSE's API is just as undocumented as BSE's and also fronted by
+Akamai — it could start demanding a browser session the same way. If it does,
+the routes degrade to the RSS path automatically, and the realistic next step
+is a licensed data feed rather than more scraping.

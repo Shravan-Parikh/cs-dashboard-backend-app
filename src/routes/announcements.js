@@ -13,6 +13,26 @@ import {
 import { nameLookup, companiesForIndex } from '../companies.js';
 import { bucketCatalogue, resolveBuckets, bucketFor } from '../csRelevance.js';
 import { csFilings, allFilings } from '../bseRss.js';
+import { nseCompanyFilings, nseMarketFilings } from '../nseClient.js';
+
+/*
+ * Source order for every filings route (see backend/README.md, "Where filings come from"):
+ *   1. BSE API        — complete, but Akamai has blocked it since late Nov 2026.
+ *   2. NSE API        — full history for NSE-listed companies (nseClient.js).
+ *   3. BSE RSS feed   — today only (+ Firestore snapshots); last resort, and the
+ *                       only source for BSE-only companies.
+ * A BSE block is remembered for a few minutes so we don't pay a 403 per request.
+ */
+const BLOCK_MEMO_MS = 10 * 60 * 1000;
+let bseBlockedAt = 0;
+const bseKnownBlocked = () => Date.now() - bseBlockedAt < BLOCK_MEMO_MS;
+const noteBlocked = () => {
+  bseBlockedAt = Date.now();
+};
+
+const NSE_NOTE =
+  'BSE is blocking its announcements API, so filings are shown from NSE’s corporate announcements ' +
+  '(the same filings, from NSE’s copy; PDFs open from NSE). Companies listed only on BSE show today’s filings only.';
 
 const router = Router();
 
@@ -143,9 +163,13 @@ router.get('/announcements/latest', async (req, res) => {
   // One cheap probe first: if BSE is blocking us, 35 parallel slices would all
   // fail anyway and the user would be told to "refresh to retry".
   try {
+    if (bseKnownBlocked()) throw new BseBlockedError();
     await fetchPage({ from: to, to, category: 'Result', subcategory: 'Financial Results', attempts: 1 });
   } catch (e) {
-    if (isBseBlocked(e)) return latestFromRss(req, res, { days, limit, buckets, keyword, index, scrips });
+    if (isBseBlocked(e)) {
+      noteBlocked();
+      return latestFromFallback(req, res, { days, limit, buckets, keyword, index, scrips });
+    }
   }
 
   const started = Date.now();
@@ -239,10 +263,18 @@ router.get('/announcements/latest', async (req, res) => {
  * The latest feed, served from BSE's RSS while the API is blocked. Same
  * response shape as the API path, plus `meta.source` and a coverage note.
  */
-async function latestFromRss(req, res, { days, limit, buckets, keyword, index, scrips }) {
+async function latestFromFallback(req, res, { days, limit, buckets, keyword, index, scrips }) {
   const started = Date.now();
   let data;
+  let source = 'nse';
   try {
+    const rows = await nseMarketFilings({ days });
+    data = { rows, coverage: { fetchedAt: new Date().toISOString() } };
+  } catch (e) {
+    console.warn('[latest] NSE unavailable, falling back to BSE RSS:', e.message);
+    source = 'rss';
+  }
+  if (source === 'rss') try {
     // Scoped to named companies (dashboard, "My companies"): include filings the
     // headline rules couldn't bucket. Many BSE headlines are just "Disclosure
     // attached." — fine to drop from a market-wide CS feed, not from your own
@@ -260,7 +292,7 @@ async function latestFromRss(req, res, { days, limit, buckets, keyword, index, s
     .filter((r) => wanted.has(r.bucket) || (scrips.size > 0 && r.bucket === 'other'))
     .map((r) => {
       const nm = names.get(r.scrip_code) || {};
-      return { ...r, symbol: nm.symbol || '', company: r.company || nm.company || r.scrip_code, inUniverse: names.has(r.scrip_code) };
+      return { ...r, symbol: nm.symbol || r.symbol || '', company: r.company || nm.company || r.scrip_code, inUniverse: names.has(r.scrip_code) };
     });
 
   const perBucket = {};
@@ -288,9 +320,8 @@ async function latestFromRss(req, res, { days, limit, buckets, keyword, index, s
       scoped: scrips.size > 0 ? 'scrips' : index !== 'All' ? 'index' : 'market',
       fetchedAt: data.coverage.fetchedAt,
       elapsedMs: Date.now() - started,
-      source: 'rss',
-      coverage: data.coverage,
-      notice: rssNote(data.coverage),
+      source,
+      ...(source === 'rss' ? { coverage: data.coverage, notice: rssNote(data.coverage) } : { notice: NSE_NOTE }),
     },
   });
 }
@@ -315,10 +346,19 @@ router.get('/company/:scrip', async (req, res) => {
   let raw;
   let rssMeta = null;
   try {
+    if (bseKnownBlocked()) throw new BseBlockedError();
     raw = await fetchAnnouncements({ from, to, scripCode: scrip, category: '-1', maxPages: 40 });
   } catch (e) {
     if (!isBseBlocked(e)) return res.status(502).json({ error: `BSE request failed: ${e.message}` });
+    noteBlocked();
     try {
+      raw = await nseCompanyFilings(scrip, { from, to }); // null = not listed on NSE
+      if (raw) rssMeta = { source: 'nse', notice: NSE_NOTE };
+    } catch (e3) {
+      console.warn('[company] NSE unavailable:', e3.message);
+      raw = null;
+    }
+    if (!raw) try {
       const data = await allFilings({ days: Math.min(90, months * 31), idToken: req.idToken });
       raw = data.rows.filter((r) => r.scrip_code === scrip);
       rssMeta = { source: 'rss', coverage: data.coverage, notice: rssNote(data.coverage) };
@@ -330,7 +370,8 @@ router.get('/company/:scrip', async (req, res) => {
   const names = nameLookup();
   const nm = names.get(scrip) || {};
   const rows = raw
-    .map((r) => ({ ...r, ...bucketFor(r) }))
+    // NSE rows arrive already bucketed from NSE's own categories.
+    .map((r) => (r.exchange === 'NSE' ? r : { ...r, ...bucketFor(r) }))
     .sort((a, b) => (b.news_dt || '').localeCompare(a.news_dt || ''));
 
   // Category mix, so the panel can show where this company's filings cluster.
@@ -392,20 +433,37 @@ router.post('/announcements', async (req, res) => {
   let fetched, failed;
   let rssMeta = null;
   try {
+    if (bseKnownBlocked()) throw new BseBlockedError();
     ({ announcements: fetched, failed } = await fetchForScrips(scrips, { from, to, category }));
   } catch (e) {
     if (!isBseBlocked(e)) return res.status(502).json({ error: `BSE request failed: ${e.message}` });
-    try {
+    noteBlocked();
+    // NSE per company (sequential — nseClient serialises anyway); whatever
+    // NSE can't serve goes to the RSS path below.
+    fetched = [];
+    failed = [];
+    const viaRss = [];
+    for (const s of scrips) {
+      try {
+        const rows = await nseCompanyFilings(s, { from, to });
+        if (rows) fetched.push(...rows);
+        else viaRss.push(s);
+      } catch {
+        viaRss.push(s);
+      }
+    }
+    if (viaRss.length < scrips.length) rssMeta = { source: 'nse', notice: NSE_NOTE };
+    if (viaRss.length) try {
       const data = await allFilings({ days: daysSince(from), idToken: req.idToken });
-      const want = new Set(scrips);
-      fetched = data.rows.filter((r) => {
+      const want = new Set(viaRss);
+      fetched.push(...data.rows.filter((r) => {
         const day = (r.news_dt || '').slice(0, 10);
         return want.has(r.scrip_code) && day >= from && day <= to;
-      });
-      failed = [];
-      rssMeta = { source: 'rss', coverage: data.coverage, notice: rssNote(data.coverage) };
+      }));
+      if (!rssMeta) rssMeta = { source: 'rss', coverage: data.coverage, notice: rssNote(data.coverage) };
     } catch {
-      return blocked(res);
+      if (!rssMeta) return blocked(res);
+      failed = viaRss;
     }
   }
   const failedSet = new Set(failed);
@@ -434,7 +492,8 @@ router.post('/announcements', async (req, res) => {
   }
 
   // Verify/resolve PDF links (Live vs His) for a reasonable-sized result set.
-  const urls = rows.map((r) => r.pdf_url).filter(Boolean);
+  // Only BSE links need Live/His resolution; NSE links are direct.
+  const urls = rows.map((r) => r.pdf_url).filter((u) => u && u.includes('bseindia.com'));
   let resolved = false;
   if (urls.length > 0 && urls.length <= RESOLVE_CAP) {
     const map = await resolveMany(urls);

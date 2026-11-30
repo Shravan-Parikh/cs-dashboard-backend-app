@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import archiver from 'archiver';
-import { downloadPdf, resolvePdfUrl } from '../bseClient.js';
+import { downloadPdf as downloadBsePdf, resolvePdfUrl as resolveBsePdfUrl } from '../bseClient.js';
+import { isNseAttachment, downloadNsePdf } from '../nseClient.js';
 
 // Public router: only the read-only PDF proxy. It's public because the link is
 // opened in a new browser tab (which can't send the Authorization header), and
@@ -16,11 +17,15 @@ const BSE_HOST = 'www.bseindia.com';
 function isBseAttachment(url) {
   try {
     const u = new URL(url);
-    return u.hostname === BSE_HOST && u.pathname.includes('/corpfiling/');
+    return (u.hostname === BSE_HOST && u.pathname.includes('/corpfiling/')) || isNseAttachment(url);
   } catch {
     return false;
   }
 }
+
+// NSE attachments (served while BSE blocks its API) download directly.
+const downloadPdf = (url) => (isNseAttachment(url) ? downloadNsePdf(url) : downloadBsePdf(url));
+const resolvePdfUrl = (url) => (isNseAttachment(url) ? url : resolveBsePdfUrl(url));
 
 /**
  * GET /api/pdf?url=<bse attachment url>
